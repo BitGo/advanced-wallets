@@ -23,7 +23,8 @@
     "check:openapi:masterExpress": "bash scripts/check-openapi-masterExpress.sh",
     "container:build:master-bitgo-express": "podman build --build-arg PORT=3081 -t master-bitgo-express .",
     "container:build:advanced-wallet-manager": "podman build --build-arg PORT=3080 -t advanced-wallet-manager .",
-    "bump-versions": "ts-node scripts/bump-version.ts"
+    "bump-versions": "ts-node scripts/bump-version.ts",
+    "preinstall": "node ./scripts/ci-oidc-check.js"
   },
   "dependencies": {
     "@api-ts/io-ts-http": "^3.2.1",
