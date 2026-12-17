@@ -781,6 +781,10 @@ describe('POST /api/v1/:coin/advancedwallet/:walletId/sendMany', () => {
     });
 
     it('should be able to sign a fill nonce transaction', async () => {
+      // 1 wei self-send to `baseAddress` with nonce 2, which the SDK decodes and verifies against the declared intent
+      const baseAddress = '0x1234567890123456789012345678901234567890';
+      const fillNonceTxHex =
+        '02ed83088bb002843b9aca00843b9aca008252089412345678901234567890123456789012345678900180c0808080';
       const walletGetNock = nock(bitgoApiUrl)
         .get(`/api/v2/${coin}/wallet/${walletId}`)
         .matchHeader('any', () => true)
@@ -790,6 +794,7 @@ describe('POST /api/v1/:coin/advancedwallet/:walletId/sendMany', () => {
           keys: ['user-key-id', 'backup-key-id', 'bitgo-key-id'],
           multisigType: 'tss',
           multisigTypeVersion: 'MPCv2',
+          coinSpecific: { baseAddress },
         });
 
       const nocks = nockEcdsaMpcv2SendManySigningFlow({
@@ -798,6 +803,7 @@ describe('POST /api/v1/:coin/advancedwallet/:walletId/sendMany', () => {
         bitgoApiUrl,
         advancedWalletManagerUrl,
         txRequestId: tssTxRequestId,
+        serializedTxHex: fillNonceTxHex,
       });
 
       const response = await agent
