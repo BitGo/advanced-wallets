@@ -155,6 +155,17 @@ paths:
         - `signablePayload`: Data to sign (format varies by coin)
         - `algorithm`: `ecdsa` or `eddsa`
 
+        Sends from ETH-like coins also include the transaction details used to compute the operation hash:
+        `coin`, `recipients`, `expireTime`, `contractSequenceId` and, for tokens, `tokenContractAddress`.
+        To validate a transaction before signing, recompute the operation hash from these fields and reject the
+        request if it does not match `signablePayload`. The details are informational unless this check is performed.
+
+        The operation hash is the Solidity packed keccak256 of:
+        - Native coins: `string prefix, address to, uint256 amount, bytes data, uint256 expireTime, uint256 contractSequenceId`
+        - Tokens: `string prefix, address to, uint256 amount, address tokenContractAddress, uint256 expireTime, uint256 contractSequenceId`
+
+        Use empty bytes if `data` is omitted. The prefix depends on `coin` (e.g. `ETHER` for `hteth`, `ERC20` for its ERC-20 tokens).
+
         **Response:**
         - `signature`: Signed output (format varies by coin)
       operationId: signTransaction
@@ -179,6 +190,12 @@ paths:
                   source: 'user'
                   signablePayload: '0x8a3f7c9e...'
                   algorithm: 'ecdsa'
+                  coin: 'hteth'
+                  recipients:
+                    - address: '0xe9cbfdf9e02f4ee37ec81683a4be934b4eecc295'
+                      amount: '10000'
+                  expireTime: 1735689600
+                  contractSequenceId: 5
       responses:
         '200':
           description: Transaction or message signed successfully
@@ -522,6 +539,48 @@ components:
           minLength: 1
         algorithm:
           $ref: '#/components/schemas/SigningAlgorithm'
+        coin:
+          type: string
+          description: Coin or token identifier. Determines the operation hash prefix. ETH-like coins only.
+          example: 'hteth'
+        recipients:
+          type: array
+          description: |
+            Transaction recipients. ETH-like coins only. For batched sends this is the batcher contract, with the
+            individual recipients encoded in `data`.
+          items:
+            $ref: '#/components/schemas/SignRecipient'
+        expireTime:
+          type: integer
+          description: Operation expiry in seconds since epoch, set by the Advanced Wallet Manager at signing time. ETH-like coins only.
+          example: 1735689600
+        contractSequenceId:
+          type: integer
+          description: Wallet contract sequence ID. ETH-like coins only.
+          example: 5
+        tokenContractAddress:
+          type: string
+          description: Token contract address. Present only when `coin` is a token.
+          example: '0x21782ccd72a67223df0d5a7dfa4db2343e4ee6aa'
+
+    SignRecipient:
+      type: object
+      required:
+        - address
+        - amount
+      properties:
+        address:
+          type: string
+          description: Destination address
+          example: '0xe9cbfdf9e02f4ee37ec81683a4be934b4eecc295'
+        amount:
+          type: string
+          description: Amount in base units, as a decimal string
+          example: '10000'
+        data:
+          type: string
+          description: Contract call data in hex. Not covered by the operation hash for token sends.
+          example: '0xa9059cbb'
 
     SignResponse:
       type: object

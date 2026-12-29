@@ -34,6 +34,12 @@ export function isEthLikeCoin(coin: BaseCoin): coin is AbstractEthLikeNewCoins {
   return isEthPure || isEthLike;
 }
 
+export function getTokenContractAddress(coin: AbstractEthLikeNewCoins): string | undefined {
+  return 'tokenContractAddress' in coin && typeof coin.tokenContractAddress === 'string'
+    ? coin.tokenContractAddress
+    : undefined;
+}
+
 export function isCosmosLikeCoin(coin: BaseCoin): coin is CosmosCoin {
   return coin.getConfig().features.includes(CoinFeature.COSMOS_LIKE_COINS);
 }
