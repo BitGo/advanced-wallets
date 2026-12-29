@@ -9,8 +9,14 @@ import express from 'express';
 import * as sinon from 'sinon';
 import * as configModule from '../../../initConfig';
 import coinFactory from '../../../shared/coinFactory';
+import { BitGoAPI } from '@bitgo-beta/sdk-api';
 import { BaseCoin } from '@bitgo-beta/sdk-core';
-import { CoinFamily } from '@bitgo-beta/statics';
+import { CoinFamily, coins } from '@bitgo-beta/statics';
+import {
+  SignParams,
+  SignParamsSchema,
+} from '../../../advancedWalletManager/keyProviderClient/types/sign';
+import { isEthLikeCoin } from '../../../shared/coinUtils';
 
 describe('signMultisigTransaction', () => {
   let cfg: AdvancedWalletManagerConfig;
@@ -269,6 +275,7 @@ describe('signMultisigTransaction — external signing mode', () => {
     const ethCoinStub = {
       getFamily: () => CoinFamily.ETH,
       getFullName: () => 'Test Ethereum',
+      getChain: () => 'hteth',
       getDefaultExpireTime: sinon.stub().returns(mockExpireTime),
       getOperationSha3ForExecuteAndConfirm: sinon.stub().returns(mockOperationHash),
     } as unknown as BaseCoin;
@@ -281,7 +288,14 @@ describe('signMultisigTransaction — external signing mode', () => {
       isBatch: false,
     };
 
-    it('should call POST /sign with operationHash and return halfSigned', async () => {
+    const transactionDetails = {
+      coin: 'hteth',
+      recipients: txPrebuild.recipients,
+      expireTime: mockExpireTime,
+      contractSequenceId: txPrebuild.nextContractSequenceId,
+    };
+
+    it('should call POST /sign with operationHash, transaction details and return halfSigned', async () => {
       coinStub = sinon.stub(coinFactory, 'getCoin').resolves(ethCoinStub);
 
       const signNock = nock(keyProviderUrl)
@@ -290,6 +304,7 @@ describe('signMultisigTransaction — external signing mode', () => {
           source: 'user',
           signablePayload: mockOperationHash,
           algorithm: 'ecdsa',
+          ...transactionDetails,
         })
         .reply(200, { signature: mockSignature });
 
@@ -345,6 +360,8 @@ describe('signMultisigTransaction — external signing mode', () => {
           source: 'user',
           signablePayload: mockOperationHash,
           algorithm: 'ecdsa',
+          ...transactionDetails,
+          contractSequenceId: 0,
         })
         .reply(200, { signature: mockSignature });
 
@@ -372,6 +389,7 @@ describe('signMultisigTransaction — external signing mode', () => {
           source: 'user',
           signablePayload: mockOperationHash,
           algorithm: 'ecdsa',
+          ...transactionDetails,
         })
         .reply(500, { error: 'KMS unavailable' });
 
@@ -381,6 +399,73 @@ describe('signMultisigTransaction — external signing mode', () => {
         .send({ source: 'user', pub: userPub, txPrebuild });
 
       response.status.should.equal(500);
+    });
+
+    describe('operation hash recomputation', function () {
+      const recipient = txPrebuild.recipients[0];
+
+      async function signWithRealCoin(coinName: string, recipients: Record<string, unknown>[]) {
+        const coin = await coinFactory.getCoin(coinName, new BitGoAPI({ env: 'test' }));
+        coinStub = sinon.stub(coinFactory, 'getCoin').resolves(coin);
+        if (!isEthLikeCoin(coin)) {
+          throw new Error(`${coinName} is not an ETH-like coin`);
+        }
+
+        let signParams: SignParams | undefined;
+        nock(keyProviderUrl)
+          .post('/sign', (body) => {
+            signParams = SignParamsSchema.strict().parse(body);
+            return true;
+          })
+          .reply(200, { signature: mockSignature });
+
+        const response = await agent
+          .post(`/api/${coinName}/multisig/sign`)
+          .set('Authorization', `Bearer ${accessToken}`)
+          .send({ source: 'user', pub: userPub, txPrebuild: { ...txPrebuild, recipients } });
+        response.status.should.equal(200);
+
+        if (
+          !signParams?.recipients ||
+          signParams.expireTime === undefined ||
+          signParams.contractSequenceId === undefined
+        ) {
+          throw new Error('transaction details missing from /sign request');
+        }
+
+        const recomputedHash = coin.getOperationSha3ForExecuteAndConfirm(
+          signParams.recipients,
+          signParams.expireTime,
+          signParams.contractSequenceId,
+        );
+        return { signParams, recomputedHash };
+      }
+
+      it('should send details matching the signed hash for a native coin', async function () {
+        const recipientWithData = { ...recipient, data: '0xa9059cbb' };
+        const { signParams, recomputedHash } = await signWithRealCoin('hteth', [
+          { ...recipientWithData, unrelated: 'field' },
+        ]);
+
+        recomputedHash.should.equal(signParams.signablePayload);
+        signParams.should.have.property('coin', 'hteth');
+        signParams.should.have.property('recipients').which.deepEqual([recipientWithData]);
+        signParams.should.not.have.property('tokenContractAddress');
+      });
+
+      it('should include the token contract address for a token', async function () {
+        const token = 'hterc18dp';
+        const { signParams, recomputedHash } = await signWithRealCoin(token, [recipient]);
+
+        recomputedHash.should.equal(signParams.signablePayload);
+        signParams.should.have.property('coin', token);
+        signParams.should.have.property('recipients').which.deepEqual([recipient]);
+        const tokenConfig = coins.get(token);
+        if (!('contractAddress' in tokenConfig)) {
+          throw new Error(`${token} has no contract address`);
+        }
+        signParams.should.have.property('tokenContractAddress', tokenConfig.contractAddress);
+      });
     });
   });
 });

@@ -12,7 +12,7 @@ import coinFactory from '../../shared/coinFactory';
 import { isExternalSigningEnabledForCoin, isNonBitgoKeySource } from './utils/utils';
 import { SignResponse } from '../keyProviderClient/types/sign';
 import { MPCType } from './ecdsaEddsaSignTransaction';
-import { isEthLikeCoin } from '../../shared/coinUtils';
+import { getTokenContractAddress, isEthLikeCoin } from '../../shared/coinUtils';
 import { UserOrBackupKey } from '../../shared/types';
 
 type EthTxPrebuild = SignFinalOptions['txPrebuild'];
@@ -166,6 +166,11 @@ async function signEthTransactionExternally({
       source,
       signablePayload: operationHash,
       algorithm: MPCType.ECDSA,
+      coin: coin.getChain(),
+      recipients: recipients.map(({ address, amount, data }) => ({ address, amount, data })),
+      expireTime,
+      contractSequenceId: sequenceId,
+      tokenContractAddress: getTokenContractAddress(coin),
     });
   } catch (error: any) {
     throw {
